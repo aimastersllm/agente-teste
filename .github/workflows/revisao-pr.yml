@@ -1,18 +1,20 @@
 # Revisão automática de pull requests (Fase 6 do aimastersllm).
 #
-# Quem revisa: o agente de revisão do SDK do OpenHands (OpenHands/extensions, plugins/pr-review),
-# com o Qwen3-Coder que roda no Kaggle, chamado direto pelo túnel ngrok.
+# Quem revisa: o Qwen3-Coder que roda no Kaggle (chamado direto pelo túnel ngrok), com o contexto,
+# o prompt e o guia de revisão do revisor do SDK do OpenHands (OpenHands/extensions,
+# plugins/pr-review e skills/code-review).
 #
 # Quando roda: ao abrir um PR (ou tirá-lo de rascunho) e quando o PR recebe o rótulo "review-this".
 # Se o Kaggle estiver desligado, a revisão é pulada com um aviso. Para revisar depois, ligue o
 # Kaggle e adicione o rótulo "review-this" ao PR. O rótulo é retirado ao fim, para poder ser
 # usado de novo.
 #
-# Os passos são os da ação OpenHands/extensions/plugins/pr-review, com dois acréscimos:
-# - o LLM recebe os ajustes do perfil qwen-kaggle do Canvas (chamada de ferramenta nativa,
-#   contexto, tempo de espera); sem eles o Qwen não usava ferramentas e não postava a revisão;
-# - se mesmo assim o agente terminar sem postar, ele é lembrado uma vez e, por fim, o próprio
-#   workflow publica o texto dele como comentário de revisão (nunca como aprovação).
+# Por que uma chamada só, e não o agente revisor do OpenHands: testado com o Qwen3-Coder 30B, o
+# agente não seguia o protocolo de revisão. Sem chamada de ferramenta nativa ele só escrevia a
+# revisão e terminava sem postar; com ela, passou 4 min lendo arquivos e acabou editando o código
+# em vez de revisar (456 mil tokens). Numa chamada única, com o mesmo contexto (diff, issue ligada,
+# revisões anteriores) e o guia de revisão, ele responde a revisão, e o workflow a publica como
+# comentário (nunca como aprovação).
 #
 # Segurança:
 # - só roda para PRs de branches deste repositório (PRs de fork não recebem os segredos);
@@ -113,7 +115,7 @@ jobs:
         with:
           enable-cache: false
 
-      - name: Revisar com o OpenHands
+      - name: Revisar (prompt do revisor do OpenHands, Qwen no Kaggle)
         if: steps.kaggle.outputs.ligado == 'true'
         env:
           UV_PYTHON: '3.12'
@@ -122,8 +124,6 @@ jobs:
           LLM_BASE_URL: ${{ secrets.LLM_BASE_URL }}/v1
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # Contexto do Qwen no Kaggle: 64k. As skills públicas encheriam o contexto.
           LOAD_PUBLIC_SKILLS: 'false'
           COLLECT_FEEDBACK: 'false'
           USE_SUB_AGENTS: 'false'
@@ -141,34 +141,32 @@ jobs:
         run: |
           cd "$RUNNER_TEMP/pr-review-workspace"
           cat > "$RUNNER_TEMP/revisar.py" <<'PY'
-          """Roda o revisor do OpenHands e garante que a revisão chegue ao PR (como comentário)."""
+          """Revisão em uma chamada: contexto e prompt do revisor do OpenHands, resposta do Qwen,
+          publicada pelo workflow como comentário de revisão."""
           import json, os, sys, urllib.request
-          from datetime import datetime, timezone
+          from pathlib import Path
 
-          sys.path.insert(0, os.path.join(os.environ["GITHUB_WORKSPACE"], "extensions/plugins/pr-review/scripts"))
-          import agent_script as revisor
-          from openhands.sdk import LLM
-          from openhands.sdk.conversation import get_agent_final_response
+          EXT = Path(os.environ["GITHUB_WORKSPACE"]) / "extensions"
+          sys.path.insert(0, str(EXT / "plugins/pr-review/scripts"))
+          import agent_script as revisor  # noqa: E402
 
-          REPO, PR = os.environ["REPO_NAME"], os.environ["PR_NUMBER"]
-          INICIO = datetime.now(timezone.utc)
-
-
-          def llm_do_qwen(**config):
-              """Os mesmos ajustes do perfil qwen-kaggle do Canvas. Sem native_tool_calling, o SDK não
-              reconhece o modelo e pede as ferramentas em texto, formato que o Qwen não segue: ele só
-              escrevia a revisão e terminava, sem postar."""
-              config.update(native_tool_calling=True, max_input_tokens=57344, max_output_tokens=8192,
-                            timeout=900, num_retries=3, temperature=0.7, top_p=0.8, top_k=20)
-              return LLM(**config)
-
-
-          revisor.LLM = llm_do_qwen
+          REGRAS = """
+          ## Regras desta execução
+          - Você não tem ferramentas aqui: não rode comandos, não leia nem altere arquivos. Tudo o que
+            precisa está nesta mensagem. Ignore os pedidos acima de ler arquivos ou postar pela API do
+            GitHub: o workflow publica a sua resposta.
+          - Responda só com a revisão, em português do Brasil, em Markdown:
+            1. um resumo de uma ou duas frases;
+            2. os problemas concretos, cada um com arquivo e linha, o que falha e por quê, e a correção;
+            3. se não houver problema concreto, diga isso claramente.
+          - Não invente problemas, estilo ou "melhorias" opcionais. Confira cada afirmação no diff.
+          - Não aprove nem peça mudanças: quem decide o merge é um humano.
+          """
 
 
           def github(metodo, caminho, corpo=None):
               req = urllib.request.Request(
-                  f"https://api.github.com/repos/{REPO}/{caminho}", method=metodo,
+                  f"https://api.github.com/repos/{os.environ['REPO_NAME']}/{caminho}", method=metodo,
                   data=json.dumps(corpo).encode() if corpo is not None else None,
                   headers={"Authorization": f"Bearer {os.environ['GITHUB_TOKEN']}",
                            "Accept": "application/vnd.github+json"})
@@ -176,46 +174,48 @@ jobs:
                   return json.loads(r.read() or b"null")
 
 
-          def revisao_publicada():
-              for r in github("GET", f"pulls/{PR}/reviews?per_page=100"):
-                  quando = r.get("submitted_at")
-                  if (r["user"]["login"] == "github-actions[bot]" and quando
-                          and datetime.fromisoformat(quando.replace("Z", "+00:00")) >= INICIO):
-                      return True
-              return False
+          def qwen(mensagens):
+              corpo = {"model": "qwen-coder", "messages": mensagens, "max_tokens": 3000,
+                       "temperature": 0.7, "top_p": 0.8, "top_k": 20}
+              req = urllib.request.Request(
+                  os.environ["LLM_BASE_URL"].rstrip("/") + "/chat/completions",
+                  data=json.dumps(corpo).encode(),
+                  headers={"Authorization": f"Bearer {os.environ['LLM_API_KEY']}",
+                           "Content-Type": "application/json", "ngrok-skip-browser-warning": "1"})
+              with urllib.request.urlopen(req, timeout=900) as r:
+                  resposta = json.loads(r.read())
+              uso = resposta.get("usage") or {}
+              print(f"Tokens: entrada {uso.get('prompt_tokens')}, saída {uso.get('completion_tokens')}")
+              return (resposta["choices"][0]["message"].get("content") or "").strip()
 
 
-          original = revisor.run_review
+          config = revisor.validate_environment()
+          pr = config["pr_info"]
+          manifesto, patches, commit_id, contexto = revisor.fetch_pr_context(
+              pr["number"], Path(config["repo_dir"]))
+          prompt = revisor.format_prompt(
+              skill_trigger="/codereview", title=pr.get("title") or "N/A",
+              body=pr.get("body") or "No description provided", repo_name=pr["repo_name"],
+              base_branch=pr.get("base_branch") or "main", head_branch=pr.get("head_branch") or "N/A",
+              pr_number=pr["number"], commit_id=commit_id, diff=patches, files_manifest=manifesto,
+              review_context=contexto, require_evidence=False, collect_feedback=False,
+              review_run_url=config["review_run_url"], use_sub_agents=False,
+              require_pinned_actions=False, repo_dir=config["repo_dir"],
+              base_repo_dir=config["base_repo_dir"])
+          guia = (EXT / "skills/code-review/SKILL.md").read_text(encoding="utf-8")
+          orientacao = Path(config["base_repo_dir"]) / "AGENTS.md"
+          if orientacao.is_file():
+              guia += "\n\n## Orientações do repositório (AGENTS.md da base)\n\n" + orientacao.read_text(encoding="utf-8")
 
-
-          def run_review(conversation, prompt):
-              conversation = original(conversation, prompt)
-              if revisao_publicada():
-                  print("Revisão publicada pelo agente.")
-                  return conversation
-              print("O agente não publicou a revisão; pedindo uma vez.")
-              conversation.send_message(
-                  f"You have not posted the review yet. Post it now on pull request #{PR} of {REPO} "
-                  f"with the terminal tool, for example: gh pr review {PR} --repo {REPO} --comment "
-                  "--body-file review.md. Use a COMMENT review only: do not approve and do not "
-                  "request changes.")
-              conversation.run()
-              if revisao_publicada():
-                  print("Revisão publicada pelo agente, depois do lembrete.")
-                  return conversation
-              texto = (get_agent_final_response(conversation.state.events) or "").strip()
-              if texto:
-                  github("POST", f"pulls/{PR}/reviews", {"event": "COMMENT", "body":
-                         "**Revisão automática** (OpenHands + Qwen3-Coder no Kaggle). O agente não "
-                         "postou a revisão, então o workflow publicou o texto final dele.\n\n" + texto})
-                  print("Revisão publicada pelo workflow.")
-              else:
-                  print("::warning::O agente terminou sem produzir uma revisão.")
-              return conversation
-
-
-          revisor.run_review = run_review
-          revisor.main()
+          texto = qwen([{"role": "system", "content": guia + "\n" + REGRAS},
+                        {"role": "user", "content": prompt + "\n" + REGRAS}])
+          if not texto:
+              sys.exit("O modelo não respondeu a revisão.")
+          github("POST", f"pulls/{pr['number']}/reviews", {"event": "COMMENT", "commit_id": commit_id,
+                 "body": "**Revisão automática** (Qwen3-Coder no Kaggle, com o prompt do revisor do "
+                         f"OpenHands). Confira antes de aceitar.\n\n{texto}\n\n---\n"
+                         f"[Execução]({config['review_run_url']})"})
+          print("Revisão publicada no PR.")
           PY
           uv run --no-config --no-project --with openhands-sdk --with openhands-tools --with lmnr \
             python "$RUNNER_TEMP/revisar.py"
