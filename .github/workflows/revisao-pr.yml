@@ -8,10 +8,11 @@
 # Kaggle e adicione o rótulo "review-this" ao PR. O rótulo é retirado ao fim, para poder ser
 # usado de novo.
 #
-# Os passos são os da ação OpenHands/extensions/plugins/pr-review, com um acréscimo: o Qwen às
-# vezes termina com a revisão só no texto final, sem postá-la. Nesse caso o agente é lembrado uma
-# vez e, se ainda assim não postar, o próprio workflow publica o texto dele como comentário de
-# revisão (nunca como aprovação).
+# Os passos são os da ação OpenHands/extensions/plugins/pr-review, com dois acréscimos:
+# - o LLM recebe os ajustes do perfil qwen-kaggle do Canvas (chamada de ferramenta nativa,
+#   contexto, tempo de espera); sem eles o Qwen não usava ferramentas e não postava a revisão;
+# - se mesmo assim o agente terminar sem postar, ele é lembrado uma vez e, por fim, o próprio
+#   workflow publica o texto dele como comentário de revisão (nunca como aprovação).
 #
 # Segurança:
 # - só roda para PRs de branches deste repositório (PRs de fork não recebem os segredos);
@@ -146,10 +147,23 @@ jobs:
 
           sys.path.insert(0, os.path.join(os.environ["GITHUB_WORKSPACE"], "extensions/plugins/pr-review/scripts"))
           import agent_script as revisor
+          from openhands.sdk import LLM
           from openhands.sdk.conversation import get_agent_final_response
 
           REPO, PR = os.environ["REPO_NAME"], os.environ["PR_NUMBER"]
           INICIO = datetime.now(timezone.utc)
+
+
+          def llm_do_qwen(**config):
+              """Os mesmos ajustes do perfil qwen-kaggle do Canvas. Sem native_tool_calling, o SDK não
+              reconhece o modelo e pede as ferramentas em texto, formato que o Qwen não segue: ele só
+              escrevia a revisão e terminava, sem postar."""
+              config.update(native_tool_calling=True, max_input_tokens=57344, max_output_tokens=8192,
+                            timeout=900, num_retries=3, temperature=0.7, top_p=0.8, top_k=20)
+              return LLM(**config)
+
+
+          revisor.LLM = llm_do_qwen
 
 
           def github(metodo, caminho, corpo=None):
