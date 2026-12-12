@@ -8,13 +8,18 @@
 # Kaggle e adicione o rótulo "review-this" ao PR. O rótulo é retirado ao fim, para poder ser
 # usado de novo.
 #
+# Os passos são os da ação OpenHands/extensions/plugins/pr-review, com um acréscimo: o Qwen às
+# vezes termina com a revisão só no texto final, sem postá-la. Nesse caso o agente é lembrado uma
+# vez e, se ainda assim não postar, o próprio workflow publica o texto dele como comentário de
+# revisão (nunca como aprovação).
+#
 # Segurança:
 # - só roda para PRs de branches deste repositório (PRs de fork não recebem os segredos);
 # - o token do Actions só lê o código e comenta; o GitHub não deixa o Actions aprovar PRs;
 # - LLM_API_KEY e LLM_BASE_URL são segredos do repositório e aparecem mascarados nos logs;
-# - a ação está presa a um commit: só muda com um PR neste repositório;
-# - o token do agente de código não tem a permissão "Workflows", então ele não consegue alterar
-#   este arquivo.
+# - as extensões do OpenHands estão presas a um commit;
+# - todo o código que roda com os segredos está neste arquivo, e o token do agente de código não
+#   tem a permissão "Workflows": ele não consegue alterar este arquivo.
 name: Revisão do PR (OpenHands + Qwen no Kaggle)
 
 on:
@@ -29,6 +34,9 @@ permissions:
 concurrency:
   group: revisao-pr-${{ github.event.pull_request.number }}
   cancel-in-progress: false
+
+env:
+  EXTENSOES_SHA: d8edbfad40ce7426bcb0f85179c13e2ec94ae758
 
 jobs:
   revisar:
@@ -56,18 +64,147 @@ jobs:
             echo "$aviso" >> "$GITHUB_STEP_SUMMARY"
           fi
 
+      - name: Baixar as extensões do OpenHands
+        if: steps.kaggle.outputs.ligado == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: OpenHands/extensions
+          ref: ${{ env.EXTENSOES_SHA }}
+          path: extensions
+          persist-credentials: false
+
+      - name: Baixar o PR
+        if: steps.kaggle.outputs.ligado == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+          path: pr-repo
+
+      - name: Baixar a base (orientações do repositório)
+        if: steps.kaggle.outputs.ligado == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+          path: pr-review-base
+
+      # Como na ação original: o agente trabalha numa pasta vazia, com o PR e a base dentro dela.
+      - name: Preparar a pasta da revisão
+        if: steps.kaggle.outputs.ligado == 'true'
+        run: |
+          W="$RUNNER_TEMP/pr-review-workspace"
+          rm -rf "$W" && mkdir -p "$W"
+          mv "$GITHUB_WORKSPACE/pr-repo" "$W/pr-repo"
+          mv "$GITHUB_WORKSPACE/pr-review-base" "$W/base-repo"
+
+      - name: Python
+        if: steps.kaggle.outputs.ligado == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: uv
+        if: steps.kaggle.outputs.ligado == 'true'
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: false
+
       - name: Revisar com o OpenHands
         if: steps.kaggle.outputs.ligado == 'true'
-        uses: OpenHands/extensions/plugins/pr-review@d8edbfad40ce7426bcb0f85179c13e2ec94ae758
-        with:
-          extensions-version: d8edbfad40ce7426bcb0f85179c13e2ec94ae758
-          llm-model: openai/qwen-coder
-          llm-base-url: ${{ secrets.LLM_BASE_URL }}/v1
-          llm-api-key: ${{ secrets.LLM_API_KEY }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
+        env:
+          UV_PYTHON: '3.12'
+          AGENT_KIND: openhands
+          LLM_MODEL: openai/qwen-coder
+          LLM_BASE_URL: ${{ secrets.LLM_BASE_URL }}/v1
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # Contexto do Qwen no Kaggle: 64k. As skills públicas encheriam o contexto.
-          load-public-skills: 'false'
-          collect-feedback: 'false'
+          LOAD_PUBLIC_SKILLS: 'false'
+          COLLECT_FEEDBACK: 'false'
+          USE_SUB_AGENTS: 'false'
+          REQUIRE_EVIDENCE: 'false'
+          REQUIRE_PINNED_ACTIONS: 'false'
+          REVIEW_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          PR_REPO_DIR: pr-repo
+          PR_BASE_REPO_DIR: base-repo
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_BASE_BRANCH: ${{ github.event.pull_request.base.ref }}
+          PR_HEAD_BRANCH: ${{ github.event.pull_request.head.ref }}
+          REPO_NAME: ${{ github.repository }}
+        run: |
+          cd "$RUNNER_TEMP/pr-review-workspace"
+          cat > "$RUNNER_TEMP/revisar.py" <<'PY'
+          """Roda o revisor do OpenHands e garante que a revisão chegue ao PR (como comentário)."""
+          import json, os, sys, urllib.request
+          from datetime import datetime, timezone
+
+          sys.path.insert(0, os.path.join(os.environ["GITHUB_WORKSPACE"], "extensions/plugins/pr-review/scripts"))
+          import agent_script as revisor
+          from openhands.sdk.conversation import get_agent_final_response
+
+          REPO, PR = os.environ["REPO_NAME"], os.environ["PR_NUMBER"]
+          INICIO = datetime.now(timezone.utc)
+
+
+          def github(metodo, caminho, corpo=None):
+              req = urllib.request.Request(
+                  f"https://api.github.com/repos/{REPO}/{caminho}", method=metodo,
+                  data=json.dumps(corpo).encode() if corpo is not None else None,
+                  headers={"Authorization": f"Bearer {os.environ['GITHUB_TOKEN']}",
+                           "Accept": "application/vnd.github+json"})
+              with urllib.request.urlopen(req, timeout=60) as r:
+                  return json.loads(r.read() or b"null")
+
+
+          def revisao_publicada():
+              for r in github("GET", f"pulls/{PR}/reviews?per_page=100"):
+                  quando = r.get("submitted_at")
+                  if (r["user"]["login"] == "github-actions[bot]" and quando
+                          and datetime.fromisoformat(quando.replace("Z", "+00:00")) >= INICIO):
+                      return True
+              return False
+
+
+          original = revisor.run_review
+
+
+          def run_review(conversation, prompt):
+              conversation = original(conversation, prompt)
+              if revisao_publicada():
+                  print("Revisão publicada pelo agente.")
+                  return conversation
+              print("O agente não publicou a revisão; pedindo uma vez.")
+              conversation.send_message(
+                  f"You have not posted the review yet. Post it now on pull request #{PR} of {REPO} "
+                  f"with the terminal tool, for example: gh pr review {PR} --repo {REPO} --comment "
+                  "--body-file review.md. Use a COMMENT review only: do not approve and do not "
+                  "request changes.")
+              conversation.run()
+              if revisao_publicada():
+                  print("Revisão publicada pelo agente, depois do lembrete.")
+                  return conversation
+              texto = (get_agent_final_response(conversation.state.events) or "").strip()
+              if texto:
+                  github("POST", f"pulls/{PR}/reviews", {"event": "COMMENT", "body":
+                         "**Revisão automática** (OpenHands + Qwen3-Coder no Kaggle). O agente não "
+                         "postou a revisão, então o workflow publicou o texto final dele.\n\n" + texto})
+                  print("Revisão publicada pelo workflow.")
+              else:
+                  print("::warning::O agente terminou sem produzir uma revisão.")
+              return conversation
+
+
+          revisor.run_review = run_review
+          revisor.main()
+          PY
+          uv run --no-config --no-project --with openhands-sdk --with openhands-tools --with lmnr \
+            python "$RUNNER_TEMP/revisar.py"
 
       - name: Retirar o rótulo review-this
         if: always() && github.event.action == 'labeled'
