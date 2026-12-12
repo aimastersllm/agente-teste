@@ -1,0 +1,76 @@
+# Revisão automática de pull requests (Fase 6 do aimastersllm).
+#
+# Quem revisa: o agente de revisão do SDK do OpenHands (OpenHands/extensions, plugins/pr-review),
+# com o Qwen3-Coder que roda no Kaggle, chamado direto pelo túnel ngrok.
+#
+# Quando roda: ao abrir um PR (ou tirá-lo de rascunho) e quando o PR recebe o rótulo "review-this".
+# Se o Kaggle estiver desligado, a revisão é pulada com um aviso. Para revisar depois, ligue o
+# Kaggle e adicione o rótulo "review-this" ao PR. O rótulo é retirado ao fim, para poder ser
+# usado de novo.
+#
+# Segurança:
+# - só roda para PRs de branches deste repositório (PRs de fork não recebem os segredos);
+# - o token do Actions só lê o código e comenta; o GitHub não deixa o Actions aprovar PRs;
+# - LLM_API_KEY e LLM_BASE_URL são segredos do repositório e aparecem mascarados nos logs;
+# - a ação está presa a um commit: só muda com um PR neste repositório;
+# - o token do agente de código não tem a permissão "Workflows", então ele não consegue alterar
+#   este arquivo.
+name: Revisão do PR (OpenHands + Qwen no Kaggle)
+
+on:
+  pull_request:
+    types: [opened, ready_for_review, labeled]
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: revisao-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  revisar:
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      ((github.event.action != 'labeled' && !github.event.pull_request.draft) ||
+       github.event.label.name == 'review-this')
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Kaggle ligado?
+        id: kaggle
+        env:
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LLM_BASE_URL: ${{ secrets.LLM_BASE_URL }}
+        run: |
+          codigo=$(printf 'Authorization: Bearer %s\n' "$LLM_API_KEY" \
+            | curl -sS -o /dev/null -w '%{http_code}' -m 20 -H @- "${LLM_BASE_URL%/}/v1/models" || true)
+          if [ "$codigo" = "200" ]; then
+            echo "ligado=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ligado=false" >> "$GITHUB_OUTPUT"
+            aviso="Kaggle desligado (HTTP $codigo): revisão pulada. Ligue o Kaggle e adicione o rótulo review-this ao PR."
+            echo "::notice::$aviso"
+            echo "$aviso" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Revisar com o OpenHands
+        if: steps.kaggle.outputs.ligado == 'true'
+        uses: OpenHands/extensions/plugins/pr-review@d8edbfad40ce7426bcb0f85179c13e2ec94ae758
+        with:
+          extensions-version: d8edbfad40ce7426bcb0f85179c13e2ec94ae758
+          llm-model: openai/qwen-coder
+          llm-base-url: ${{ secrets.LLM_BASE_URL }}/v1
+          llm-api-key: ${{ secrets.LLM_API_KEY }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          # Contexto do Qwen no Kaggle: 64k. As skills públicas encheriam o contexto.
+          load-public-skills: 'false'
+          collect-feedback: 'false'
+
+      - name: Retirar o rótulo review-this
+        if: always() && github.event.action == 'labeled'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh pr edit ${{ github.event.pull_request.number }} -R ${{ github.repository }} --remove-label review-this || true
